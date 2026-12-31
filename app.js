@@ -72,9 +72,14 @@
   const dropzone = document.getElementById("dropzone");
   const dropzoneText = document.getElementById("dropzoneText");
   const uploadFileInput = document.getElementById("uploadFileInput");
+  const singleTitleField = document.getElementById("singleTitleField");
   const uploadTitleInput = document.getElementById("uploadTitleInput");
   const uploadArtistInput = document.getElementById("uploadArtistInput");
   const uploadAlbumInput = document.getElementById("uploadAlbumInput");
+  const uploadProgressWrap = document.getElementById("uploadProgressWrap");
+  const uploadProgressLabel = document.getElementById("uploadProgressLabel");
+  const uploadProgressPct = document.getElementById("uploadProgressPct");
+  const uploadProgressFill = document.getElementById("uploadProgressFill");
   const uploadSubmitBtn = document.getElementById("uploadSubmitBtn");
 
   const toastContainer = document.getElementById("toastContainer");
@@ -734,7 +739,22 @@
     await fetchCloudTracks();
   });
 
-  // Upload Flow (Supabase Storage + tracks table)
+  // Parse "Artist - Title.mp3" or fallback to filename
+  function parseFileMetadata(fileName, fallbackArtist, fallbackAlbum) {
+    const base = fileName.replace(/\.[^/.]+$/, "").trim();
+    let title = base;
+    let artist = fallbackArtist || "Unknown Artist";
+    const album = fallbackAlbum || "Unknown Album";
+
+    const sepMatch = base.match(/^(.+?)\s[-–—]\s(.+)$/);
+    if (sepMatch) {
+      if (!fallbackArtist) artist = sepMatch[1].trim();
+      title = sepMatch[2].trim();
+    }
+    return { title: title || base, artist, album };
+  }
+
+  // Upload Flow (Single & Bulk Upload to Supabase Storage + tracks table)
   document.getElementById("openUploadBtn").addEventListener("click", () => {
     if (!state.supabaseUrl || !state.supabaseKey) {
       showToast("Connect your Supabase project first", true);
@@ -742,17 +762,34 @@
       return;
     }
     uploadForm.reset();
-    dropzoneText.textContent = "Tap to choose an audio file or drag & drop here";
+    singleTitleField.classList.remove("hidden");
+    uploadProgressWrap.classList.add("hidden");
+    uploadProgressFill.style.width = "0%";
+    dropzoneText.textContent = "Tap to choose one or many audio files, or drag & drop here";
+    uploadSubmitBtn.textContent = "Upload Songs";
     openModal(uploadModal);
   });
 
   uploadFileInput.addEventListener("change", () => {
-    const file = uploadFileInput.files?.[0];
-    if (file) {
+    const files = Array.from(uploadFileInput.files || []);
+    if (files.length === 0) return;
+
+    if (files.length === 1) {
+      const file = files[0];
+      singleTitleField.classList.remove("hidden");
       dropzoneText.textContent = `${file.name} (${formatBytes(file.size)})`;
-      if (!uploadTitleInput.value) {
-        uploadTitleInput.value = file.name.replace(/\.[^/.]+$/, "");
+      const parsed = parseFileMetadata(file.name, "", "");
+      if (!uploadTitleInput.value) uploadTitleInput.value = parsed.title;
+      if (!uploadArtistInput.value && parsed.artist !== "Unknown Artist") {
+        uploadArtistInput.value = parsed.artist;
       }
+      uploadSubmitBtn.textContent = "Upload Song";
+    } else {
+      const totalSize = files.reduce((sum, f) => sum + f.size, 0);
+      singleTitleField.classList.add("hidden");
+      uploadTitleInput.value = "";
+      dropzoneText.textContent = `${files.length} songs selected (${formatBytes(totalSize)} total)`;
+      uploadSubmitBtn.textContent = `Upload ${files.length} Songs`;
     }
   });
 
@@ -774,67 +811,106 @@
     }
   });
 
-  uploadForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const file = uploadFileInput.files?.[0];
-    if (!file) return;
+  async function uploadSingleTrack(file, overrideTitle, overrideArtist, overrideAlbum) {
+    const parsed = parseFileMetadata(file.name, overrideArtist, overrideAlbum);
+    const title = overrideTitle || parsed.title;
+    const artist = parsed.artist;
+    const album = parsed.album;
+    const uniqueSuffix = Math.random().toString(36).slice(2, 7);
+    const filePath = `${Date.now()}-${uniqueSuffix}-${sanitizeFileName(file.name)}`;
 
-    const title = uploadTitleInput.value.trim() || file.name.replace(/\.[^/.]+$/, "");
-    const artist = uploadArtistInput.value.trim() || "Unknown Artist";
-    const album = uploadAlbumInput.value.trim() || "Unknown Album";
-    const filePath = `${Date.now()}-${sanitizeFileName(file.name)}`;
-
-    uploadSubmitBtn.disabled = true;
-    uploadSubmitBtn.textContent = "Uploading...";
-
-    try {
-      // 1. Upload audio file to Supabase Storage
-      const uploadRes = await fetch(
-        `${state.supabaseUrl}/storage/v1/object/${BUCKET_NAME}/${encodeStoragePath(filePath)}`,
-        {
-          method: "POST",
-          headers: supabaseHeaders({
-            "Content-Type": file.type || "audio/mpeg",
-            "x-upsert": "true",
-          }),
-          body: file,
-        }
-      );
-
-      if (!uploadRes.ok) {
-        const errText = await uploadRes.text();
-        throw new Error(`Storage upload failed (${uploadRes.status}): ${errText}`);
-      }
-
-      // 2. Save metadata row in tracks table
-      const dbRes = await fetch(`${state.supabaseUrl}/rest/v1/tracks`, {
+    // 1. Upload audio file to Supabase Storage
+    const uploadRes = await fetch(
+      `${state.supabaseUrl}/storage/v1/object/${BUCKET_NAME}/${encodeStoragePath(filePath)}`,
+      {
         method: "POST",
         headers: supabaseHeaders({
-          "Content-Type": "application/json",
-          Prefer: "return=representation",
+          "Content-Type": file.type || "audio/mpeg",
+          "x-upsert": "true",
         }),
-        body: JSON.stringify({
-          title,
-          artist,
-          album,
-          file_path: filePath,
-          size: file.size,
-        }),
-      });
+        body: file,
+      }
+    );
 
-      if (!dbRes.ok) {
-        const errText = await dbRes.text();
-        throw new Error(`Database save failed (${dbRes.status}): ${errText}`);
+    if (!uploadRes.ok) {
+      const errText = await uploadRes.text();
+      throw new Error(`Storage error (${uploadRes.status}): ${errText}`);
+    }
+
+    // 2. Save metadata row in tracks table
+    const dbRes = await fetch(`${state.supabaseUrl}/rest/v1/tracks`, {
+      method: "POST",
+      headers: supabaseHeaders({
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      }),
+      body: JSON.stringify({
+        title,
+        artist,
+        album,
+        file_path: filePath,
+        size: file.size,
+      }),
+    });
+
+    if (!dbRes.ok) {
+      const errText = await dbRes.text();
+      throw new Error(`DB error (${dbRes.status}): ${errText}`);
+    }
+
+    return title;
+  }
+
+  uploadForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const files = Array.from(uploadFileInput.files || []);
+    if (files.length === 0) return;
+
+    const isBulk = files.length > 1;
+    const overrideTitle = isBulk ? "" : uploadTitleInput.value.trim();
+    const overrideArtist = uploadArtistInput.value.trim();
+    const overrideAlbum = uploadAlbumInput.value.trim();
+
+    uploadSubmitBtn.disabled = true;
+    uploadSubmitBtn.textContent = isBulk ? `Uploading 0/${files.length}...` : "Uploading...";
+    uploadProgressWrap.classList.remove("hidden");
+    uploadProgressFill.style.width = "0%";
+    uploadProgressPct.textContent = "0%";
+
+    let succeeded = 0;
+    let failed = 0;
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      uploadProgressLabel.textContent = `Uploading ${i + 1} / ${files.length}: ${file.name}`;
+      uploadSubmitBtn.textContent = isBulk ? `Uploading ${i + 1}/${files.length}...` : "Uploading...";
+
+      try {
+        await uploadSingleTrack(file, overrideTitle, overrideArtist, overrideAlbum);
+        succeeded++;
+      } catch (err) {
+        failed++;
+        showToast(`Failed "${file.name}": ${err.message}`, true);
       }
 
-      closeModal(uploadModal);
-      showToast(`Uploaded "${title}"`);
+      const pct = Math.round(((i + 1) / files.length) * 100);
+      uploadProgressFill.style.width = `${pct}%`;
+      uploadProgressPct.textContent = `${pct}%`;
+    }
+
+    uploadSubmitBtn.disabled = false;
+    uploadSubmitBtn.textContent = "Upload Songs";
+
+    if (succeeded > 0) {
       await fetchCloudTracks();
-    } catch (err) {
-      showToast(err.message || "Upload failed", true);
-    } finally {
-      uploadSubmitBtn.disabled = false;
-      uploadSubmitBtn.textContent = "Upload Song";
+      closeModal(uploadModal);
+      showToast(
+        failed > 0
+          ? `Uploaded ${succeeded} songs (${failed} failed)`
+          : succeeded === 1
+            ? "Uploaded 1 song"
+            : `Uploaded ${succeeded} songs!`
+      );
     }
   });
 

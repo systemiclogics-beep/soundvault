@@ -1,4 +1,4 @@
-const APP_CACHE = "soundvault-shell-v1";
+const APP_CACHE = "soundvault-shell-v2";
 const OFFLINE_AUDIO_CACHE = "soundvault-offline-audio-v1";
 
 const SHELL_ASSETS = [

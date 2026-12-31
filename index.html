@@ -210,27 +210,36 @@
       </div>
       <form id="uploadForm" class="modal-body">
         <div class="dropzone" id="dropzone">
-          <input id="uploadFileInput" type="file" accept=".mp3,.m4a,.aac,.flac,.wav,.ogg,.opus,.webm,audio/*" required />
-          <p id="dropzoneText">Tap to choose an audio file or drag & drop here</p>
-          <small>MP3, M4A, FLAC, WAV, OGG, OPUS</small>
+          <input id="uploadFileInput" type="file" accept=".mp3,.m4a,.aac,.flac,.wav,.ogg,.opus,.webm,audio/*" multiple required />
+          <p id="dropzoneText">Tap to choose one or many audio files, or drag & drop here</p>
+          <small>Bulk upload supported · MP3, M4A, FLAC, WAV, OGG, OPUS</small>
         </div>
-        <div class="field">
+        <div class="field" id="singleTitleField">
           <label for="uploadTitleInput">Title</label>
           <input id="uploadTitleInput" type="text" placeholder="Song title (auto-filled from filename)" />
         </div>
         <div class="field-row">
           <div class="field">
-            <label for="uploadArtistInput">Artist</label>
-            <input id="uploadArtistInput" type="text" placeholder="Artist name" />
+            <label for="uploadArtistInput">Artist (optional for bulk)</label>
+            <input id="uploadArtistInput" type="text" placeholder="Auto from 'Artist - Title' or default" />
           </div>
           <div class="field">
-            <label for="uploadAlbumInput">Album</label>
+            <label for="uploadAlbumInput">Album (optional for bulk)</label>
             <input id="uploadAlbumInput" type="text" placeholder="Album name" />
+          </div>
+        </div>
+        <div id="uploadProgressWrap" class="upload-progress hidden">
+          <div class="upload-progress-head">
+            <span id="uploadProgressLabel">Uploading 0 / 0...</span>
+            <span id="uploadProgressPct" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="uploadProgressFill" class="progress-fill" style="width: 0%"></div>
           </div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="uploadModal">Cancel</button>
-          <button id="uploadSubmitBtn" type="submit" class="btn btn-primary">Upload Song</button>
+          <button id="uploadSubmitBtn" type="submit" class="btn btn-primary">Upload Songs</button>
         </div>
       </form>
     </div>
