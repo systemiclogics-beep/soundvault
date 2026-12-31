@@ -1,0 +1,870 @@
+(() => {
+  const OFFLINE_CACHE_NAME = "soundvault-offline-audio-v1";
+  const BUCKET_NAME = "music";
+  const STORAGE_KEYS = {
+    supabaseUrl: "sv_supabase_url",
+    supabaseKey: "sv_supabase_key",
+    favorites: "sv_favorites",
+    cachedTracks: "sv_cached_tracks",
+    volume: "sv_volume",
+  };
+
+  const DEFAULT_SUPABASE_URL = "https://wypzrgphvnlhpfudemxw.supabase.co";
+  const DEFAULT_SUPABASE_KEY = "sb_publishable_irFJ6lpBw5xorUm9xQbVdg_iR5wfzNr";
+
+  const state = {
+    supabaseUrl: (localStorage.getItem(STORAGE_KEYS.supabaseUrl) || DEFAULT_SUPABASE_URL).replace(/\/+$/, ""),
+    supabaseKey: localStorage.getItem(STORAGE_KEYS.supabaseKey) || DEFAULT_SUPABASE_KEY,
+    cloudTracks: [],
+    localTracks: [],
+    favorites: new Set(JSON.parse(localStorage.getItem(STORAGE_KEYS.favorites) || "[]")),
+    offlineCached: new Set(JSON.parse(localStorage.getItem(STORAGE_KEYS.cachedTracks) || "[]")),
+    filter: "all", // all | favorites | offline
+    searchQuery: "",
+    currentTrackKey: null,
+    isPlaying: false,
+    shuffle: false,
+    repeat: "off", // off | all | one
+    lastVolume: Number(localStorage.getItem(STORAGE_KEYS.volume) || "1"),
+  };
+
+  // DOM references
+  const audio = document.getElementById("audioPlayer");
+  const trackListEl = document.getElementById("trackList");
+  const emptyStateEl = document.getElementById("emptyState");
+  const emptyTitleEl = document.getElementById("emptyTitle");
+  const emptySubtitleEl = document.getElementById("emptySubtitle");
+  const trackCountLabel = document.getElementById("trackCountLabel");
+  const connectionStatus = document.getElementById("connectionStatus");
+  const setupBanner = document.getElementById("setupBanner");
+
+  const searchInput = document.getElementById("searchInput");
+  const clearSearchBtn = document.getElementById("clearSearchBtn");
+  const tabBtns = document.querySelectorAll(".tab-btn");
+  const localFilesInput = document.getElementById("localFilesInput");
+  const refreshBtn = document.getElementById("refreshBtn");
+
+  // Player controls
+  const seekBar = document.getElementById("seekBar");
+  const currentTimeEl = document.getElementById("currentTime");
+  const totalDurationEl = document.getElementById("totalDuration");
+  const nowTitleEl = document.getElementById("nowTitle");
+  const nowArtistEl = document.getElementById("nowArtist");
+  const playPauseBtn = document.getElementById("playPauseBtn");
+  const playIcon = document.getElementById("playIcon");
+  const pauseIcon = document.getElementById("pauseIcon");
+  const prevBtn = document.getElementById("prevBtn");
+  const nextBtn = document.getElementById("nextBtn");
+  const shuffleBtn = document.getElementById("shuffleBtn");
+  const repeatBtn = document.getElementById("repeatBtn");
+  const repeatOneBadge = document.getElementById("repeatOneBadge");
+  const volumeBar = document.getElementById("volumeBar");
+  const muteBtn = document.getElementById("muteBtn");
+
+  // Modals
+  const settingsModal = document.getElementById("settingsModal");
+  const settingsForm = document.getElementById("settingsForm");
+  const supabaseUrlInput = document.getElementById("supabaseUrlInput");
+  const supabaseKeyInput = document.getElementById("supabaseKeyInput");
+
+  const uploadModal = document.getElementById("uploadModal");
+  const uploadForm = document.getElementById("uploadForm");
+  const dropzone = document.getElementById("dropzone");
+  const dropzoneText = document.getElementById("dropzoneText");
+  const uploadFileInput = document.getElementById("uploadFileInput");
+  const uploadTitleInput = document.getElementById("uploadTitleInput");
+  const uploadArtistInput = document.getElementById("uploadArtistInput");
+  const uploadAlbumInput = document.getElementById("uploadAlbumInput");
+  const uploadSubmitBtn = document.getElementById("uploadSubmitBtn");
+
+  const toastContainer = document.getElementById("toastContainer");
+
+  // Helpers
+  function showToast(message, isError = false) {
+    const el = document.createElement("div");
+    el.className = `toast${isError ? " error" : ""}`;
+    el.textContent = message;
+    toastContainer.appendChild(el);
+    setTimeout(() => el.remove(), 3400);
+  }
+
+  function formatTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    return `${mins}:${secs.toString().padStart(2, "0")}`;
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "";
+    const mb = bytes / (1024 * 1024);
+    return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function encodeStoragePath(path) {
+    return path.split("/").map(encodeURIComponent).join("/");
+  }
+
+  function sanitizeFileName(name) {
+    return name.replace(/[^a-zA-Z0-9._\-() ]+/g, "_").trim();
+  }
+
+  function supabaseHeaders(extra = {}) {
+    const headers = {
+      apikey: state.supabaseKey,
+      ...extra,
+    };
+    // Legacy anon keys are JWTs (start with eyJ) and expect Authorization: Bearer.
+    // New sb_publishable_ keys are not JWTs and authenticate via apikey alone.
+    if (state.supabaseKey.startsWith("eyJ")) {
+      headers["Authorization"] = `Bearer ${state.supabaseKey}`;
+    }
+    return headers;
+  }
+
+  function buildPublicUrl(filePath, downloadFilename = "") {
+    const base = `${state.supabaseUrl}/storage/v1/object/public/${BUCKET_NAME}/${encodeStoragePath(filePath)}`;
+    if (!downloadFilename) return base;
+    return `${base}?download=${encodeURIComponent(downloadFilename)}`;
+  }
+
+  function getAllTracks() {
+    return [...state.localTracks, ...state.cloudTracks];
+  }
+
+  function getVisibleTracks() {
+    const q = state.searchQuery.trim().toLowerCase();
+    return getAllTracks().filter((track) => {
+      if (state.filter === "favorites" && !state.favorites.has(track.key)) return false;
+      if (state.filter === "offline" && !state.offlineCached.has(track.key) && !track.isLocal) return false;
+      if (q) {
+        const hay = `${track.title} ${track.artist} ${track.album}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function persistSets() {
+    localStorage.setItem(STORAGE_KEYS.favorites, JSON.stringify([...state.favorites]));
+    localStorage.setItem(STORAGE_KEYS.cachedTracks, JSON.stringify([...state.offlineCached]));
+  }
+
+  // Sync offline cache status from CacheStorage
+  async function syncOfflineCacheSet() {
+    if (!("caches" in window)) return;
+    try {
+      const cache = await caches.open(OFFLINE_CACHE_NAME);
+      const requests = await cache.keys();
+      const cachedUrls = new Set(requests.map((r) => r.url));
+      const updated = new Set();
+      for (const track of state.cloudTracks) {
+        if (cachedUrls.has(track.streamUrl)) {
+          updated.add(track.key);
+        }
+      }
+      state.offlineCached = updated;
+      persistSets();
+    } catch {
+      // Ignore cache API errors
+    }
+  }
+
+  // Fetch tracks from Supabase
+  async function fetchCloudTracks() {
+    if (!state.supabaseUrl || !state.supabaseKey) {
+      setupBanner.classList.remove("hidden");
+      connectionStatus.textContent = "Not connected";
+      connectionStatus.classList.remove("connected");
+      renderTracks();
+      return;
+    }
+
+    setupBanner.classList.add("hidden");
+    connectionStatus.textContent = "Syncing...";
+
+    try {
+      const res = await fetch(`${state.supabaseUrl}/rest/v1/tracks?select=*&order=created_at.desc`, {
+        headers: supabaseHeaders(),
+      });
+
+      if (res.status === 401 || res.status === 403) {
+        throw new Error("Invalid Supabase Key or missing policies — run supabase-setup.sql");
+      }
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(errBody.includes("tracks") ? "Run supabase-setup.sql in Supabase SQL Editor first" : `Supabase error (${res.status})`);
+      }
+
+      const rows = await res.json();
+      state.cloudTracks = (rows || []).map((row) => {
+        const ext = (row.file_path.split(".").pop() || "mp3").toLowerCase();
+        const downloadName = `${row.title}.${ext}`;
+        return {
+          id: row.id,
+          key: row.file_path,
+          title: row.title || row.file_path,
+          artist: row.artist || "Unknown Artist",
+          album: row.album || "Unknown Album",
+          size: Number(row.size) || 0,
+          streamUrl: buildPublicUrl(row.file_path),
+          downloadUrl: buildPublicUrl(row.file_path, downloadName),
+          isLocal: false,
+        };
+      });
+
+      await syncOfflineCacheSet();
+      connectionStatus.textContent = "Connected to Supabase";
+      connectionStatus.classList.add("connected");
+      renderTracks();
+    } catch (err) {
+      connectionStatus.textContent = "Offline / Error";
+      connectionStatus.classList.remove("connected");
+      showToast(err.message || "Failed to connect to Supabase", true);
+      renderTracks();
+    }
+  }
+
+  // Render Track List
+  function renderTracks() {
+    const tracks = getVisibleTracks();
+    trackCountLabel.textContent = `${tracks.length} ${tracks.length === 1 ? "track" : "tracks"}`;
+
+    if (tracks.length === 0) {
+      trackListEl.innerHTML = "";
+      emptyStateEl.classList.remove("hidden");
+      if (state.searchQuery) {
+        emptyTitleEl.textContent = "No matching tracks";
+        emptySubtitleEl.textContent = `Nothing matched "${state.searchQuery}".`;
+      } else if (state.filter === "favorites") {
+        emptyTitleEl.textContent = "No favorites yet";
+        emptySubtitleEl.textContent = "Tap the heart icon on any song to save it here.";
+      } else if (state.filter === "offline") {
+        emptyTitleEl.textContent = "No offline tracks";
+        emptySubtitleEl.textContent = "Tap the offline-save icon on any track to keep it playable without internet.";
+      } else {
+        emptyTitleEl.textContent = "Your vault is empty";
+        emptySubtitleEl.textContent = "Upload songs to Supabase Storage or click + Local Files to play from this device.";
+      }
+      return;
+    }
+
+    emptyStateEl.classList.add("hidden");
+    trackListEl.innerHTML = tracks
+      .map((track, idx) => {
+        const isCurrent = track.key === state.currentTrackKey;
+        const isFav = state.favorites.has(track.key);
+        const isOffline = track.isLocal || state.offlineCached.has(track.key);
+
+        const indexMarkup = isCurrent
+          ? `<div class="eq-bars${state.isPlaying ? "" : " paused"}" aria-hidden="true"><span></span><span></span><span></span></div>`
+          : `<span class="mono">${idx + 1}</span>`;
+
+        const cloudActions = track.isLocal
+          ? ""
+          : `<button class="icon-btn subtle${isOffline ? " active" : ""}" data-action="offline" data-key="${escapeHtml(track.key)}" title="${isOffline ? "Remove offline cache" : "Save for offline playback"}" aria-label="Toggle offline cache">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="17" height="17">
+                ${
+                  isOffline
+                    ? '<path d="M20 6 9 17l-5-5" stroke-linecap="round" stroke-linejoin="round" />'
+                    : '<path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round" stroke-linejoin="round" />'
+                }
+              </svg>
+            </button>
+            <button class="icon-btn subtle" data-action="download" data-key="${escapeHtml(track.key)}" title="Download audio file to device" aria-label="Download audio file">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="17" height="17">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button class="icon-btn subtle danger" data-action="delete" data-key="${escapeHtml(track.key)}" title="Delete from Supabase" aria-label="Delete track">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
+                <path d="M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>`;
+
+        return `
+          <div class="track-row${isCurrent ? " playing" : ""}" role="listitem" data-key="${escapeHtml(track.key)}">
+            <div class="track-index">${indexMarkup}</div>
+            <div class="track-info">
+              <div class="track-title">${escapeHtml(track.title)}</div>
+              <div class="track-sub">
+                ${isOffline ? '<span class="offline-dot" title="Available offline"></span>' : ""}
+                <span>${escapeHtml(track.artist)}</span>
+                <span>·</span>
+                <span>${escapeHtml(track.album)}</span>
+              </div>
+            </div>
+            <div class="track-actions">
+              <span class="track-size mono">${formatBytes(track.size)}</span>
+              <button class="icon-btn subtle${isFav ? " active" : ""}" data-action="favorite" data-key="${escapeHtml(track.key)}" title="Favorite" aria-label="Toggle favorite">
+                <svg viewBox="0 0 24 24" fill="${isFav ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" width="17" height="17">
+                  <path d="M12 21s-7-4.35-9.33-8.36C.77 9.4 2.42 5.5 6.2 5.5c2.1 0 3.57 1.15 4.3 2.3.73-1.15 2.2-2.3 4.3-2.3 3.78 0 5.43 3.9 3.53 7.14C19 16.65 12 21 12 21Z" stroke-linejoin="round" />
+                </svg>
+              </button>
+              ${cloudActions}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  // Playback Engine
+  function updatePlayIcons() {
+    playIcon.classList.toggle("hidden", state.isPlaying);
+    pauseIcon.classList.toggle("hidden", !state.isPlaying);
+    renderTracks();
+  }
+
+  function updateMediaSession(track) {
+    if (!("mediaSession" in navigator) || !track) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      artwork: [
+        { src: new URL("./icon.svg", window.location.href).href, sizes: "512x512", type: "image/svg+xml" },
+      ],
+    });
+  }
+
+  function syncMediaSessionPosition() {
+    if (!("mediaSession" in navigator) || !("setPositionState" in navigator.mediaSession)) return;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: audio.duration,
+          playbackRate: audio.playbackRate || 1,
+          position: Math.min(audio.currentTime, audio.duration),
+        });
+      } catch {
+        // Ignore invalid state errors
+      }
+    }
+  }
+
+  async function playTrackByKey(key) {
+    const track = getAllTracks().find((t) => t.key === key);
+    if (!track) return;
+
+    state.currentTrackKey = track.key;
+    nowTitleEl.textContent = track.title;
+    nowArtistEl.textContent = `${track.artist} · ${track.album}`;
+    document.title = `${track.title} — SoundVault`;
+
+    audio.src = track.streamUrl;
+    audio.load();
+    updateMediaSession(track);
+
+    try {
+      await audio.play();
+      state.isPlaying = true;
+    } catch {
+      state.isPlaying = false;
+      showToast("Playback blocked or failed — tap Play to retry", true);
+    }
+    updatePlayIcons();
+  }
+
+  async function togglePlayPause() {
+    if (!state.currentTrackKey) {
+      const visible = getVisibleTracks();
+      if (visible.length > 0) {
+        await playTrackByKey(visible[0].key);
+      }
+      return;
+    }
+
+    if (audio.paused) {
+      try {
+        await audio.play();
+        state.isPlaying = true;
+      } catch {
+        state.isPlaying = false;
+      }
+    } else {
+      audio.pause();
+      state.isPlaying = false;
+    }
+    updatePlayIcons();
+  }
+
+  function playAdjacent(step) {
+    const list = getVisibleTracks();
+    if (list.length === 0) return;
+
+    if (state.shuffle && list.length > 1) {
+      const others = list.filter((t) => t.key !== state.currentTrackKey);
+      const randomTrack = others[Math.floor(Math.random() * others.length)];
+      playTrackByKey(randomTrack.key);
+      return;
+    }
+
+    const currentIdx = list.findIndex((t) => t.key === state.currentTrackKey);
+    let nextIdx = currentIdx + step;
+    if (nextIdx >= list.length) {
+      if (state.repeat === "all") nextIdx = 0;
+      else return;
+    }
+    if (nextIdx < 0) nextIdx = list.length - 1;
+    playTrackByKey(list[nextIdx].key);
+  }
+
+  // Offline Cache & Direct Download
+  async function toggleOfflineCache(track) {
+    if (!("caches" in window)) {
+      showToast("Offline caching is not supported in this browser", true);
+      return;
+    }
+
+    const cache = await caches.open(OFFLINE_CACHE_NAME);
+    if (state.offlineCached.has(track.key)) {
+      await cache.delete(track.streamUrl);
+      state.offlineCached.delete(track.key);
+      persistSets();
+      renderTracks();
+      showToast(`Removed "${track.title}" from offline storage`);
+      return;
+    }
+
+    showToast(`Saving "${track.title}" for offline playback...`);
+    try {
+      const res = await fetch(track.streamUrl);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await cache.put(track.streamUrl, res.clone());
+      state.offlineCached.add(track.key);
+      persistSets();
+      renderTracks();
+      showToast(`Saved "${track.title}" for offline listening`);
+    } catch (err) {
+      showToast(`Offline save failed: ${err.message}`, true);
+    }
+  }
+
+  function downloadTrackToDevice(track) {
+    const a = document.createElement("a");
+    a.href = track.downloadUrl;
+    a.download = track.title;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast(`Downloading "${track.title}"...`);
+  }
+
+  async function deleteCloudTrack(track) {
+    if (!confirm(`Delete "${track.title}" permanently from Supabase?`)) return;
+    try {
+      // Delete storage object
+      await fetch(`${state.supabaseUrl}/storage/v1/object/${BUCKET_NAME}/${encodeStoragePath(track.key)}`, {
+        method: "DELETE",
+        headers: supabaseHeaders(),
+      });
+
+      // Delete metadata row
+      const dbRes = await fetch(`${state.supabaseUrl}/rest/v1/tracks?id=eq.${encodeURIComponent(track.id)}`, {
+        method: "DELETE",
+        headers: supabaseHeaders(),
+      });
+      if (!dbRes.ok) throw new Error(`Delete failed (${dbRes.status})`);
+
+      state.cloudTracks = state.cloudTracks.filter((t) => t.key !== track.key);
+      state.favorites.delete(track.key);
+      state.offlineCached.delete(track.key);
+      persistSets();
+      renderTracks();
+      showToast(`Deleted "${track.title}"`);
+    } catch (err) {
+      showToast(err.message || "Delete failed", true);
+    }
+  }
+
+  // Track list click delegation
+  trackListEl.addEventListener("click", (e) => {
+    const actionBtn = e.target.closest("button[data-action]");
+    if (actionBtn) {
+      e.stopPropagation();
+      const action = actionBtn.dataset.action;
+      const key = actionBtn.dataset.key;
+      const track = getAllTracks().find((t) => t.key === key);
+      if (!track) return;
+
+      if (action === "favorite") {
+        if (state.favorites.has(key)) state.favorites.delete(key);
+        else state.favorites.add(key);
+        persistSets();
+        renderTracks();
+      } else if (action === "offline") {
+        toggleOfflineCache(track);
+      } else if (action === "download") {
+        downloadTrackToDevice(track);
+      } else if (action === "delete") {
+        deleteCloudTrack(track);
+      }
+      return;
+    }
+
+    const row = e.target.closest(".track-row");
+    if (!row) return;
+    const key = row.dataset.key;
+    if (key === state.currentTrackKey) {
+      togglePlayPause();
+    } else {
+      playTrackByKey(key);
+    }
+  });
+
+  // Audio Events
+  audio.addEventListener("timeupdate", () => {
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    const pct = (audio.currentTime / audio.duration) * 100;
+    seekBar.value = String(pct);
+    currentTimeEl.textContent = formatTime(audio.currentTime);
+    totalDurationEl.textContent = formatTime(audio.duration);
+  });
+
+  audio.addEventListener("loadedmetadata", () => {
+    totalDurationEl.textContent = formatTime(audio.duration);
+    syncMediaSessionPosition();
+  });
+
+  audio.addEventListener("play", () => {
+    state.isPlaying = true;
+    if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+    syncMediaSessionPosition();
+    updatePlayIcons();
+  });
+
+  audio.addEventListener("pause", () => {
+    state.isPlaying = false;
+    if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
+    updatePlayIcons();
+  });
+
+  audio.addEventListener("ended", () => {
+    if (state.repeat === "one") {
+      audio.currentTime = 0;
+      audio.play();
+      return;
+    }
+    playAdjacent(1);
+  });
+
+  seekBar.addEventListener("input", () => {
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    audio.currentTime = (Number(seekBar.value) / 100) * audio.duration;
+    syncMediaSessionPosition();
+  });
+
+  // Transport controls
+  playPauseBtn.addEventListener("click", togglePlayPause);
+  prevBtn.addEventListener("click", () => {
+    if (audio.currentTime > 3) {
+      audio.currentTime = 0;
+    } else {
+      playAdjacent(-1);
+    }
+  });
+  nextBtn.addEventListener("click", () => playAdjacent(1));
+
+  shuffleBtn.addEventListener("click", () => {
+    state.shuffle = !state.shuffle;
+    shuffleBtn.classList.toggle("active", state.shuffle);
+    showToast(state.shuffle ? "Shuffle on" : "Shuffle off");
+  });
+
+  repeatBtn.addEventListener("click", () => {
+    const order = ["off", "all", "one"];
+    state.repeat = order[(order.indexOf(state.repeat) + 1) % order.length];
+    repeatBtn.classList.toggle("active", state.repeat !== "off");
+    repeatOneBadge.classList.toggle("hidden", state.repeat !== "one");
+    repeatBtn.title = `Repeat: ${state.repeat}`;
+    showToast(`Repeat: ${state.repeat}`);
+  });
+
+  // Volume
+  audio.volume = state.lastVolume;
+  volumeBar.value = String(state.lastVolume);
+
+  volumeBar.addEventListener("input", () => {
+    const v = Number(volumeBar.value);
+    audio.volume = v;
+    if (v > 0) state.lastVolume = v;
+    localStorage.setItem(STORAGE_KEYS.volume, String(v));
+  });
+
+  muteBtn.addEventListener("click", () => {
+    if (audio.volume > 0) {
+      state.lastVolume = audio.volume;
+      audio.volume = 0;
+      volumeBar.value = "0";
+    } else {
+      audio.volume = state.lastVolume || 1;
+      volumeBar.value = String(audio.volume);
+    }
+  });
+
+  // Media Session Action Handlers (Lock Screen & Bluetooth Controls)
+  if ("mediaSession" in navigator) {
+    const safeHandler = (action, fn) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, fn);
+      } catch {
+        // Unsupported action in this browser
+      }
+    };
+    safeHandler("play", () => audio.play());
+    safeHandler("pause", () => audio.pause());
+    safeHandler("previoustrack", () => playAdjacent(-1));
+    safeHandler("nexttrack", () => playAdjacent(1));
+    safeHandler("seekbackward", (details) => {
+      audio.currentTime = Math.max(0, audio.currentTime - (details.seekOffset || 10));
+      syncMediaSessionPosition();
+    });
+    safeHandler("seekforward", (details) => {
+      audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + (details.seekOffset || 10));
+      syncMediaSessionPosition();
+    });
+    safeHandler("seekto", (details) => {
+      if (details.seekTime != null) {
+        audio.currentTime = details.seekTime;
+        syncMediaSessionPosition();
+      }
+    });
+  }
+
+  // Search & Filters
+  searchInput.addEventListener("input", () => {
+    state.searchQuery = searchInput.value;
+    clearSearchBtn.classList.toggle("hidden", !state.searchQuery);
+    renderTracks();
+  });
+
+  clearSearchBtn.addEventListener("click", () => {
+    searchInput.value = "";
+    state.searchQuery = "";
+    clearSearchBtn.classList.add("hidden");
+    renderTracks();
+  });
+
+  tabBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      tabBtns.forEach((b) => {
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+      });
+      btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
+      state.filter = btn.dataset.filter;
+      renderTracks();
+    });
+  });
+
+  // Local Files loader (instant playback without backend)
+  localFilesInput.addEventListener("change", () => {
+    const files = Array.from(localFilesInput.files || []);
+    if (files.length === 0) return;
+
+    for (const file of files) {
+      const objectUrl = URL.createObjectURL(file);
+      state.localTracks.unshift({
+        key: `local/${Date.now()}-${Math.random().toString(36).slice(2)}-${file.name}`,
+        title: file.name.replace(/\.[^/.]+$/, ""),
+        artist: "Local Device",
+        album: "On-Device Audio",
+        size: file.size,
+        streamUrl: objectUrl,
+        downloadUrl: objectUrl,
+        isLocal: true,
+      });
+    }
+    localFilesInput.value = "";
+    renderTracks();
+    showToast(`Added ${files.length} local ${files.length === 1 ? "song" : "songs"}`);
+  });
+
+  refreshBtn.addEventListener("click", () => fetchCloudTracks());
+
+  // Modals
+  function openModal(modal) {
+    modal.classList.remove("hidden");
+  }
+
+  function closeModal(modal) {
+    modal.classList.add("hidden");
+  }
+
+  document.querySelectorAll("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = document.getElementById(btn.dataset.close);
+      if (target) closeModal(target);
+    });
+  });
+
+  [settingsModal, uploadModal].forEach((modal) => {
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeModal(modal);
+    });
+  });
+
+  function openSettings() {
+    supabaseUrlInput.value = state.supabaseUrl;
+    supabaseKeyInput.value = state.supabaseKey;
+    openModal(settingsModal);
+  }
+
+  document.getElementById("openSettingsBtn").addEventListener("click", openSettings);
+  document.getElementById("bannerSettingsBtn").addEventListener("click", openSettings);
+
+  settingsForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    state.supabaseUrl = supabaseUrlInput.value.trim().replace(/\/+$/, "");
+    state.supabaseKey = supabaseKeyInput.value.trim();
+    localStorage.setItem(STORAGE_KEYS.supabaseUrl, state.supabaseUrl);
+    localStorage.setItem(STORAGE_KEYS.supabaseKey, state.supabaseKey);
+    closeModal(settingsModal);
+    await fetchCloudTracks();
+  });
+
+  // Upload Flow (Supabase Storage + tracks table)
+  document.getElementById("openUploadBtn").addEventListener("click", () => {
+    if (!state.supabaseUrl || !state.supabaseKey) {
+      showToast("Connect your Supabase project first", true);
+      openSettings();
+      return;
+    }
+    uploadForm.reset();
+    dropzoneText.textContent = "Tap to choose an audio file or drag & drop here";
+    openModal(uploadModal);
+  });
+
+  uploadFileInput.addEventListener("change", () => {
+    const file = uploadFileInput.files?.[0];
+    if (file) {
+      dropzoneText.textContent = `${file.name} (${formatBytes(file.size)})`;
+      if (!uploadTitleInput.value) {
+        uploadTitleInput.value = file.name.replace(/\.[^/.]+$/, "");
+      }
+    }
+  });
+
+  dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("dragover");
+  });
+
+  dropzone.addEventListener("dragleave", () => {
+    dropzone.classList.remove("dragover");
+  });
+
+  dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("dragover");
+    if (e.dataTransfer?.files?.length) {
+      uploadFileInput.files = e.dataTransfer.files;
+      uploadFileInput.dispatchEvent(new Event("change"));
+    }
+  });
+
+  uploadForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = uploadFileInput.files?.[0];
+    if (!file) return;
+
+    const title = uploadTitleInput.value.trim() || file.name.replace(/\.[^/.]+$/, "");
+    const artist = uploadArtistInput.value.trim() || "Unknown Artist";
+    const album = uploadAlbumInput.value.trim() || "Unknown Album";
+    const filePath = `${Date.now()}-${sanitizeFileName(file.name)}`;
+
+    uploadSubmitBtn.disabled = true;
+    uploadSubmitBtn.textContent = "Uploading...";
+
+    try {
+      // 1. Upload audio file to Supabase Storage
+      const uploadRes = await fetch(
+        `${state.supabaseUrl}/storage/v1/object/${BUCKET_NAME}/${encodeStoragePath(filePath)}`,
+        {
+          method: "POST",
+          headers: supabaseHeaders({
+            "Content-Type": file.type || "audio/mpeg",
+            "x-upsert": "true",
+          }),
+          body: file,
+        }
+      );
+
+      if (!uploadRes.ok) {
+        const errText = await uploadRes.text();
+        throw new Error(`Storage upload failed (${uploadRes.status}): ${errText}`);
+      }
+
+      // 2. Save metadata row in tracks table
+      const dbRes = await fetch(`${state.supabaseUrl}/rest/v1/tracks`, {
+        method: "POST",
+        headers: supabaseHeaders({
+          "Content-Type": "application/json",
+          Prefer: "return=representation",
+        }),
+        body: JSON.stringify({
+          title,
+          artist,
+          album,
+          file_path: filePath,
+          size: file.size,
+        }),
+      });
+
+      if (!dbRes.ok) {
+        const errText = await dbRes.text();
+        throw new Error(`Database save failed (${dbRes.status}): ${errText}`);
+      }
+
+      closeModal(uploadModal);
+      showToast(`Uploaded "${title}"`);
+      await fetchCloudTracks();
+    } catch (err) {
+      showToast(err.message || "Upload failed", true);
+    } finally {
+      uploadSubmitBtn.disabled = false;
+      uploadSubmitBtn.textContent = "Upload Song";
+    }
+  });
+
+  // Keyboard shortcuts (desktop)
+  document.addEventListener("keydown", (e) => {
+    if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      togglePlayPause();
+    } else if (e.key === "/") {
+      e.preventDefault();
+      searchInput.focus();
+    } else if (e.key === "ArrowRight") {
+      audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 5);
+    } else if (e.key === "ArrowLeft") {
+      audio.currentTime = Math.max(0, audio.currentTime - 5);
+    } else if (e.key.toLowerCase() === "n") {
+      playAdjacent(1);
+    } else if (e.key.toLowerCase() === "p") {
+      playAdjacent(-1);
+    }
+  });
+
+  // Register Service Worker
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => {
+      // SW registration may fail on file:// origins
+    });
+  }
+
+  // Initial Load
+  fetchCloudTracks();
+})();

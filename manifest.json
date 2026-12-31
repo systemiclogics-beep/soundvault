@@ -1,0 +1,18 @@
+{
+  "name": "SoundVault — Personal Music Player",
+  "short_name": "SoundVault",
+  "description": "Personal cloud music player powered by Cloudflare R2",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#111113",
+  "theme_color": "#111113",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
