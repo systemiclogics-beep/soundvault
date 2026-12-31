@@ -1,4 +1,4 @@
-const APP_CACHE = "soundvault-shell-v3";
+const APP_CACHE = "soundvault-shell-v4";
 const OFFLINE_AUDIO_CACHE = "soundvault-offline-audio-v1";
 
 const SHELL_ASSETS = [
@@ -36,11 +36,10 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
 
-  // Serve cached offline audio first when available (supports offline playback)
+  // Serve cached offline audio first for Supabase Storage tracks
   if (
     url.pathname.includes("/storage/v1/object/public/music/") ||
-    url.pathname.includes("/stream/") ||
-    url.hostname.endsWith("archive.org")
+    url.pathname.includes("/stream/")
   ) {
     event.respondWith(
       caches.open(OFFLINE_AUDIO_CACHE).then(async (cache) => {

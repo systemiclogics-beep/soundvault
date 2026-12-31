@@ -577,6 +577,12 @@
     playAdjacent(1);
   });
 
+  audio.addEventListener("error", () => {
+    state.isPlaying = false;
+    updatePlayIcons();
+    showToast("Could not load this audio stream — try another track or refresh", true);
+  });
+
   seekBar.addEventListener("input", () => {
     if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
     audio.currentTime = (Number(seekBar.value) / 100) * audio.duration;
