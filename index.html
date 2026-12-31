@@ -88,6 +88,14 @@
         </div>
       </section>
 
+      <!-- Playlists Bar -->
+      <section class="playlists-bar" aria-label="Playlists">
+        <button id="createPlaylistBtn" class="playlist-pill new-playlist-pill" type="button">
+          <span>+ New Playlist</span>
+        </button>
+        <div id="playlistPills" class="playlist-pills"></div>
+      </section>
+
       <!-- Setup Banner (shown when Supabase is not configured yet) -->
       <section id="setupBanner" class="setup-banner hidden" aria-label="Connect Supabase">
         <div class="setup-banner-copy">
@@ -284,10 +292,48 @@
     </div>
   </div>
 
+  <!-- Create Playlist Modal -->
+  <div id="createPlaylistModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="createPlaylistTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="createPlaylistTitle">Create Playlist</h2>
+        <button class="icon-btn subtle modal-close" data-close="createPlaylistModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="createPlaylistForm" class="modal-body">
+        <div class="field">
+          <label for="playlistNameInput">Playlist Name</label>
+          <input id="playlistNameInput" type="text" placeholder="e.g. Kishore Kumar Hits, Late Night Lo-Fi" maxlength="60" required />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="createPlaylistModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add to Playlist Modal -->
+  <div id="addToPlaylistModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="addToPlaylistTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="addToPlaylistTitle">Add to Playlist</h2>
+        <button class="icon-btn subtle modal-close" data-close="addToPlaylistModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="addToPlaylistTrackName" class="muted"></div>
+        <div id="playlistChecklist" class="playlist-checklist"></div>
+        <form id="quickPlaylistForm" class="quick-playlist-row">
+          <input id="quickPlaylistNameInput" type="text" placeholder="Or create new playlist..." maxlength="60" />
+          <button type="submit" class="btn btn-primary compact">Add</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <audio id="audioPlayer" preload="metadata"></audio>
+  <audio id="audioPlayer" preload="auto"></audio>
   <script src="./app.js" defer></script>
 </body>
 </html>

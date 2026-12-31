@@ -6,6 +6,7 @@
     supabaseKey: "sv_supabase_key",
     favorites: "sv_favorites",
     cachedTracks: "sv_cached_tracks",
+    playlists: "sv_playlists",
     volume: "sv_volume",
   };
 
@@ -19,6 +20,9 @@
     localTracks: [],
     favorites: new Set(JSON.parse(localStorage.getItem(STORAGE_KEYS.favorites) || "[]")),
     offlineCached: new Set(JSON.parse(localStorage.getItem(STORAGE_KEYS.cachedTracks) || "[]")),
+    playlists: JSON.parse(localStorage.getItem(STORAGE_KEYS.playlists) || "[]"),
+    activePlaylistId: null,
+    pendingPlaylistTrackKey: null,
     filter: "all", // all | favorites | offline
     searchQuery: "",
     currentTrackKey: null,
@@ -43,6 +47,8 @@
   const tabBtns = document.querySelectorAll(".tab-btn");
   const localFilesInput = document.getElementById("localFilesInput");
   const refreshBtn = document.getElementById("refreshBtn");
+  const playlistPillsEl = document.getElementById("playlistPills");
+  const createPlaylistBtn = document.getElementById("createPlaylistBtn");
 
   // Player controls
   const seekBar = document.getElementById("seekBar");
@@ -90,6 +96,16 @@
   const archiveStatusBox = document.getElementById("archiveStatusBox");
   const archiveStatusLabel = document.getElementById("archiveStatusLabel");
   const archiveSubmitBtn = document.getElementById("archiveSubmitBtn");
+
+  const createPlaylistModal = document.getElementById("createPlaylistModal");
+  const createPlaylistForm = document.getElementById("createPlaylistForm");
+  const playlistNameInput = document.getElementById("playlistNameInput");
+
+  const addToPlaylistModal = document.getElementById("addToPlaylistModal");
+  const addToPlaylistTrackName = document.getElementById("addToPlaylistTrackName");
+  const playlistChecklistEl = document.getElementById("playlistChecklist");
+  const quickPlaylistForm = document.getElementById("quickPlaylistForm");
+  const quickPlaylistNameInput = document.getElementById("quickPlaylistNameInput");
 
   const toastContainer = document.getElementById("toastContainer");
 
@@ -159,9 +175,18 @@
 
   function getVisibleTracks() {
     const q = state.searchQuery.trim().toLowerCase();
+    const activePl = state.activePlaylistId
+      ? state.playlists.find((p) => p.id === state.activePlaylistId)
+      : null;
+    const plKeySet = activePl ? new Set(activePl.trackKeys) : null;
+
     return getAllTracks().filter((track) => {
-      if (state.filter === "favorites" && !state.favorites.has(track.key)) return false;
-      if (state.filter === "offline" && !state.offlineCached.has(track.key) && !track.isLocal) return false;
+      if (plKeySet) {
+        if (!plKeySet.has(track.key)) return false;
+      } else {
+        if (state.filter === "favorites" && !state.favorites.has(track.key)) return false;
+        if (state.filter === "offline" && !state.offlineCached.has(track.key) && !track.isLocal) return false;
+      }
       if (q) {
         const hay = `${track.title} ${track.artist} ${track.album}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -173,6 +198,25 @@
   function persistSets() {
     localStorage.setItem(STORAGE_KEYS.favorites, JSON.stringify([...state.favorites]));
     localStorage.setItem(STORAGE_KEYS.cachedTracks, JSON.stringify([...state.offlineCached]));
+  }
+
+  function persistPlaylists() {
+    localStorage.setItem(STORAGE_KEYS.playlists, JSON.stringify(state.playlists));
+  }
+
+  function renderPlaylistPills() {
+    playlistPillsEl.innerHTML = state.playlists
+      .map((pl) => {
+        const isActive = pl.id === state.activePlaylistId;
+        return `
+          <button class="playlist-pill${isActive ? " active" : ""}" data-playlist-id="${escapeHtml(pl.id)}" type="button">
+            <span>${escapeHtml(pl.name)}</span>
+            <span class="mono" style="opacity:0.7">${pl.trackKeys.length}</span>
+            <span class="playlist-del-x" data-delete-playlist="${escapeHtml(pl.id)}" title="Delete playlist" aria-label="Delete playlist">×</span>
+          </button>
+        `;
+      })
+      .join("");
   }
 
   // Sync offline cache status from CacheStorage
@@ -261,6 +305,10 @@
       if (state.searchQuery) {
         emptyTitleEl.textContent = "No matching tracks";
         emptySubtitleEl.textContent = `Nothing matched "${state.searchQuery}".`;
+      } else if (state.activePlaylistId) {
+        const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+        emptyTitleEl.textContent = pl ? `"${pl.name}" is empty` : "Playlist is empty";
+        emptySubtitleEl.textContent = "Tap the + icon on any song in All Songs to add it to this playlist.";
       } else if (state.filter === "favorites") {
         emptyTitleEl.textContent = "No favorites yet";
         emptySubtitleEl.textContent = "Tap the heart icon on any song to save it here.";
@@ -321,6 +369,11 @@
             </div>
             <div class="track-actions">
               <span class="track-size mono">${formatBytes(track.size)}</span>
+              <button class="icon-btn subtle" data-action="playlist" data-key="${escapeHtml(track.key)}" title="Add to playlist" aria-label="Add to playlist">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="17" height="17">
+                  <path d="M12 5v14M5 12h14" stroke-linecap="round" />
+                </svg>
+              </button>
               <button class="icon-btn subtle${isFav ? " active" : ""}" data-action="favorite" data-key="${escapeHtml(track.key)}" title="Favorite" aria-label="Toggle favorite">
                 <svg viewBox="0 0 24 24" fill="${isFav ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" width="17" height="17">
                   <path d="M12 21s-7-4.35-9.33-8.36C.77 9.4 2.42 5.5 6.2 5.5c2.1 0 3.57 1.15 4.3 2.3.73-1.15 2.2-2.3 4.3-2.3 3.78 0 5.43 3.9 3.53 7.14C19 16.65 12 21 12 21Z" stroke-linejoin="round" />
@@ -521,6 +574,8 @@
         else state.favorites.add(key);
         persistSets();
         renderTracks();
+      } else if (action === "playlist") {
+        openAddToPlaylistModal(track);
       } else if (action === "offline") {
         toggleOfflineCache(track);
       } else if (action === "download") {
@@ -541,8 +596,11 @@
     }
   });
 
+  let isSeeking = false;
+
   // Audio Events
   audio.addEventListener("timeupdate", () => {
+    if (isSeeking) return;
     if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
     const pct = (audio.currentTime / audio.duration) * 100;
     seekBar.value = String(pct);
@@ -585,7 +643,19 @@
 
   seekBar.addEventListener("input", () => {
     if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
-    audio.currentTime = (Number(seekBar.value) / 100) * audio.duration;
+    isSeeking = true;
+    const previewTime = (Number(seekBar.value) / 100) * audio.duration;
+    currentTimeEl.textContent = formatTime(previewTime);
+  });
+
+  seekBar.addEventListener("change", () => {
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) {
+      isSeeking = false;
+      return;
+    }
+    const targetTime = (Number(seekBar.value) / 100) * audio.duration;
+    audio.currentTime = targetTime;
+    isSeeking = false;
     syncMediaSessionPosition();
   });
 
@@ -688,7 +758,9 @@
       });
       btn.classList.add("active");
       btn.setAttribute("aria-selected", "true");
+      state.activePlaylistId = null;
       state.filter = btn.dataset.filter;
+      renderPlaylistPills();
       renderTracks();
     });
   });
@@ -734,7 +806,7 @@
     });
   });
 
-  [settingsModal, uploadModal, archiveModal].forEach((modal) => {
+  [settingsModal, uploadModal, archiveModal, createPlaylistModal, addToPlaylistModal].forEach((modal) => {
     modal.addEventListener("click", (e) => {
       if (e.target === modal) closeModal(modal);
     });
@@ -1053,6 +1125,143 @@
     }
   });
 
+  // Playlists Management
+  function createPlaylist(name, initialTrackKey = null) {
+    const clean = name.trim();
+    if (!clean) return null;
+    const pl = {
+      id: `pl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: clean,
+      trackKeys: initialTrackKey ? [initialTrackKey] : [],
+    };
+    state.playlists.push(pl);
+    persistPlaylists();
+    renderPlaylistPills();
+    return pl;
+  }
+
+  createPlaylistBtn.addEventListener("click", () => {
+    createPlaylistForm.reset();
+    openModal(createPlaylistModal);
+    setTimeout(() => playlistNameInput.focus(), 50);
+  });
+
+  createPlaylistForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const pl = createPlaylist(playlistNameInput.value);
+    if (!pl) return;
+    closeModal(createPlaylistModal);
+    showToast(`Created playlist "${pl.name}"`);
+  });
+
+  playlistPillsEl.addEventListener("click", (e) => {
+    const delBtn = e.target.closest("[data-delete-playlist]");
+    if (delBtn) {
+      e.stopPropagation();
+      const id = delBtn.dataset.deletePlaylist;
+      const pl = state.playlists.find((p) => p.id === id);
+      if (!pl) return;
+      if (!confirm(`Delete playlist "${pl.name}"? (Your songs stay in All Songs)`)) return;
+      state.playlists = state.playlists.filter((p) => p.id !== id);
+      if (state.activePlaylistId === id) {
+        state.activePlaylistId = null;
+        tabBtns.forEach((b) => {
+          const isAll = b.dataset.filter === "all";
+          b.classList.toggle("active", isAll);
+          b.setAttribute("aria-selected", String(isAll));
+        });
+      }
+      persistPlaylists();
+      renderPlaylistPills();
+      renderTracks();
+      showToast(`Deleted playlist "${pl.name}"`);
+      return;
+    }
+
+    const pill = e.target.closest("[data-playlist-id]");
+    if (!pill) return;
+    const id = pill.dataset.playlistId;
+
+    if (state.activePlaylistId === id) {
+      state.activePlaylistId = null;
+      tabBtns.forEach((b) => {
+        const isAll = b.dataset.filter === "all";
+        b.classList.toggle("active", isAll);
+        b.setAttribute("aria-selected", String(isAll));
+      });
+    } else {
+      state.activePlaylistId = id;
+      tabBtns.forEach((b) => {
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+      });
+    }
+    renderPlaylistPills();
+    renderTracks();
+  });
+
+  function renderPlaylistChecklist() {
+    const trackKey = state.pendingPlaylistTrackKey;
+    if (state.playlists.length === 0) {
+      playlistChecklistEl.innerHTML = `<div class="muted" style="padding:8px 0;">No playlists yet — create your first one below!</div>`;
+      return;
+    }
+    playlistChecklistEl.innerHTML = state.playlists
+      .map((pl) => {
+        const checked = pl.trackKeys.includes(trackKey);
+        return `
+          <label class="playlist-check-item">
+            <span class="playlist-check-left">
+              <input type="checkbox" data-check-playlist="${escapeHtml(pl.id)}" ${checked ? "checked" : ""} />
+              <span>${escapeHtml(pl.name)}</span>
+            </span>
+            <span class="muted mono">${pl.trackKeys.length}</span>
+          </label>
+        `;
+      })
+      .join("");
+  }
+
+  function openAddToPlaylistModal(track) {
+    state.pendingPlaylistTrackKey = track.key;
+    addToPlaylistTrackName.textContent = `${track.title} — ${track.artist}`;
+    quickPlaylistForm.reset();
+    renderPlaylistChecklist();
+    openModal(addToPlaylistModal);
+  }
+
+  playlistChecklistEl.addEventListener("change", (e) => {
+    const cb = e.target.closest("input[data-check-playlist]");
+    if (!cb || !state.pendingPlaylistTrackKey) return;
+    const pl = state.playlists.find((p) => p.id === cb.dataset.checkPlaylist);
+    if (!pl) return;
+
+    if (cb.checked) {
+      if (!pl.trackKeys.includes(state.pendingPlaylistTrackKey)) {
+        pl.trackKeys.push(state.pendingPlaylistTrackKey);
+      }
+      showToast(`Added to "${pl.name}"`);
+    } else {
+      pl.trackKeys = pl.trackKeys.filter((k) => k !== state.pendingPlaylistTrackKey);
+      showToast(`Removed from "${pl.name}"`);
+    }
+    persistPlaylists();
+    renderPlaylistPills();
+    renderPlaylistChecklist();
+    if (state.activePlaylistId === pl.id) renderTracks();
+  });
+
+  quickPlaylistForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = quickPlaylistNameInput.value.trim();
+    if (!name || !state.pendingPlaylistTrackKey) return;
+    const pl = createPlaylist(name, state.pendingPlaylistTrackKey);
+    if (!pl) return;
+    quickPlaylistNameInput.value = "";
+    renderPlaylistChecklist();
+    showToast(`Created "${pl.name}" & added song`);
+  });
+
   // Keyboard shortcuts (desktop)
   document.addEventListener("keydown", (e) => {
     if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
@@ -1081,5 +1290,6 @@
   }
 
   // Initial Load
+  renderPlaylistPills();
   fetchCloudTracks();
 })();
