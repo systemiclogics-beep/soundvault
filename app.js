@@ -82,6 +82,15 @@
   const uploadProgressFill = document.getElementById("uploadProgressFill");
   const uploadSubmitBtn = document.getElementById("uploadSubmitBtn");
 
+  const archiveModal = document.getElementById("archiveModal");
+  const archiveForm = document.getElementById("archiveForm");
+  const archiveUrlInput = document.getElementById("archiveUrlInput");
+  const archiveArtistInput = document.getElementById("archiveArtistInput");
+  const archiveAlbumInput = document.getElementById("archiveAlbumInput");
+  const archiveStatusBox = document.getElementById("archiveStatusBox");
+  const archiveStatusLabel = document.getElementById("archiveStatusLabel");
+  const archiveSubmitBtn = document.getElementById("archiveSubmitBtn");
+
   const toastContainer = document.getElementById("toastContainer");
 
   // Helpers
@@ -136,6 +145,9 @@
   }
 
   function buildPublicUrl(filePath, downloadFilename = "") {
+    if (/^https?:\/\//i.test(filePath)) {
+      return filePath;
+    }
     const base = `${state.supabaseUrl}/storage/v1/object/public/${BUCKET_NAME}/${encodeStoragePath(filePath)}`;
     if (!downloadFilename) return base;
     return `${base}?download=${encodeURIComponent(downloadFilename)}`;
@@ -466,13 +478,15 @@
   }
 
   async function deleteCloudTrack(track) {
-    if (!confirm(`Delete "${track.title}" permanently from Supabase?`)) return;
+    if (!confirm(`Delete "${track.title}" from your SoundVault library?`)) return;
     try {
-      // Delete storage object
-      await fetch(`${state.supabaseUrl}/storage/v1/object/${BUCKET_NAME}/${encodeStoragePath(track.key)}`, {
-        method: "DELETE",
-        headers: supabaseHeaders(),
-      });
+      // Delete storage object only if stored in Supabase Storage
+      if (!/^https?:\/\//i.test(track.key)) {
+        await fetch(`${state.supabaseUrl}/storage/v1/object/${BUCKET_NAME}/${encodeStoragePath(track.key)}`, {
+          method: "DELETE",
+          headers: supabaseHeaders(),
+        });
+      }
 
       // Delete metadata row
       const dbRes = await fetch(`${state.supabaseUrl}/rest/v1/tracks?id=eq.${encodeURIComponent(track.id)}`, {
@@ -714,7 +728,7 @@
     });
   });
 
-  [settingsModal, uploadModal].forEach((modal) => {
+  [settingsModal, uploadModal, archiveModal].forEach((modal) => {
     modal.addEventListener("click", (e) => {
       if (e.target === modal) closeModal(modal);
     });
@@ -911,6 +925,125 @@
             ? "Uploaded 1 song"
             : `Uploaded ${succeeded} songs!`
       );
+    }
+  });
+
+  // Archive.org 1-Click Collection Importer
+  function extractArchiveId(raw) {
+    const trimmed = raw.trim();
+    const match = trimmed.match(/archive\.org\/(?:details|download|metadata)\/([^/?#]+)/i);
+    return match ? decodeURIComponent(match[1]) : trimmed.replace(/^\/+|\/+$/g, "");
+  }
+
+  document.getElementById("openArchiveBtn").addEventListener("click", () => {
+    if (!state.supabaseUrl || !state.supabaseKey) {
+      showToast("Connect your Supabase project first", true);
+      openSettings();
+      return;
+    }
+    archiveForm.reset();
+    archiveStatusBox.classList.add("hidden");
+    archiveSubmitBtn.disabled = false;
+    archiveSubmitBtn.textContent = "Import All Tracks";
+    openModal(archiveModal);
+  });
+
+  archiveForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const archiveId = extractArchiveId(archiveUrlInput.value);
+    if (!archiveId) return;
+
+    const customArtist = archiveArtistInput.value.trim();
+    const customAlbum = archiveAlbumInput.value.trim();
+
+    archiveSubmitBtn.disabled = true;
+    archiveSubmitBtn.textContent = "Importing...";
+    archiveStatusBox.classList.remove("hidden");
+    archiveStatusLabel.textContent = `Fetching tracks from archive.org/details/${archiveId}...`;
+
+    try {
+      const metaRes = await fetch(`https://archive.org/metadata/${encodeURIComponent(archiveId)}`);
+      if (!metaRes.ok) throw new Error(`Archive.org error (${metaRes.status})`);
+      const meta = await metaRes.json();
+
+      const files = Array.isArray(meta.files) ? meta.files : [];
+      const extPriority = { ".mp3": 1, ".m4a": 2, ".aac": 3, ".flac": 4, ".ogg": 5, ".opus": 6, ".wav": 7 };
+
+      // Deduplicate tracks when Archive.org has both .mp3 and .ogg derivatives of the same song
+      const byBaseName = new Map();
+      for (const f of files) {
+        if (!f || !f.name) continue;
+        const lower = f.name.toLowerCase();
+        const ext = Object.keys(extPriority).find((eKey) => lower.endsWith(eKey));
+        if (!ext) continue;
+        // Skip sample/waveform/peak files
+        if (lower.includes("_spectrogram") || lower.includes("_esshigh")) continue;
+
+        const base = f.name.slice(0, -ext.length).toLowerCase();
+        const existing = byBaseName.get(base);
+        if (!existing || extPriority[ext] < extPriority[existing.ext]) {
+          byBaseName.set(base, { file: f, ext });
+        }
+      }
+
+      const selected = Array.from(byBaseName.values()).map((entry) => entry.file);
+      if (selected.length === 0) {
+        throw new Error("No audio files (.mp3/.m4a/.flac/.ogg) found in that Archive.org item");
+      }
+
+      const itemTitle = Array.isArray(meta.metadata?.title)
+        ? meta.metadata.title[0]
+        : meta.metadata?.title || archiveId;
+      const itemCreator = Array.isArray(meta.metadata?.creator)
+        ? meta.metadata.creator[0]
+        : meta.metadata?.creator || "";
+
+      const rows = selected.map((f) => {
+        const fileNameOnly = f.name.split("/").pop() || f.name;
+        const parsed = parseFileMetadata(fileNameOnly, customArtist || f.creator || itemCreator, customAlbum || f.album || itemTitle);
+        const title = (f.title && String(f.title).trim()) || parsed.title;
+        const artist = customArtist || (f.creator && String(f.creator).trim()) || parsed.artist;
+        const album = customAlbum || (f.album && String(f.album).trim()) || parsed.album;
+        const directUrl = `https://archive.org/download/${encodeURIComponent(archiveId)}/${encodeStoragePath(f.name)}`;
+
+        return {
+          title,
+          artist,
+          album,
+          file_path: directUrl,
+          size: Number(f.size) || 0,
+        };
+      });
+
+      archiveStatusLabel.textContent = `Saving ${rows.length} tracks to your Supabase library...`;
+
+      // Insert in chunks of 50 (ignoring duplicates on file_path)
+      const chunkSize = 50;
+      for (let i = 0; i < rows.length; i += chunkSize) {
+        const chunk = rows.slice(i, i + chunkSize);
+        const dbRes = await fetch(`${state.supabaseUrl}/rest/v1/tracks?on_conflict=file_path`, {
+          method: "POST",
+          headers: supabaseHeaders({
+            "Content-Type": "application/json",
+            Prefer: "resolution=ignore-duplicates,return=minimal",
+          }),
+          body: JSON.stringify(chunk),
+        });
+        if (!dbRes.ok) {
+          const errText = await dbRes.text();
+          throw new Error(`Supabase insert failed (${dbRes.status}): ${errText}`);
+        }
+      }
+
+      closeModal(archiveModal);
+      showToast(`Imported ${rows.length} tracks from Archive.org!`);
+      await fetchCloudTracks();
+    } catch (err) {
+      showToast(err.message || "Archive import failed", true);
+      archiveStatusLabel.textContent = err.message || "Import failed";
+    } finally {
+      archiveSubmitBtn.disabled = false;
+      archiveSubmitBtn.textContent = "Import All Tracks";
     }
   });
 
